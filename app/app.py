@@ -1,11 +1,19 @@
-
 from flask import Flask, jsonify
+from prometheus_flask_exporter.multiprocess import (
+    GunicornInternalPrometheusMetrics
+)
+
+# Initialize Prometheus metrics for Gunicorn multiprocess support
+metrics = GunicornInternalPrometheusMetrics.for_app_factory()
 
 
 def create_app():
     """Create and configure the EasyDeploy Flask application."""
 
     app = Flask(__name__)
+
+    # Register Prometheus metrics with Flask
+    metrics.init_app(app)
 
     @app.route("/", methods=["GET"])
     def home():
