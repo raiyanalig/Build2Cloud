@@ -1,0 +1,60 @@
+---
+- name: Deploy EasyDeploy application to AWS EC2
+  hosts: easydeploy
+  become: true
+  gather_facts: false
+
+  vars:
+    deployment_dir: /opt/easydeploy
+    local_archive: /tmp/easydeploy-deploy.tar.gz
+    remote_archive: /tmp/easydeploy-deploy.tar.gz
+
+  tasks:
+    - name: Create deployment directory
+      ansible.builtin.file:
+        path: "{{ deployment_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: "0755"
+
+    - name: Copy EasyDeploy archive to EC2
+      ansible.builtin.copy:
+        src: "{{ local_archive }}"
+        dest: "{{ remote_archive }}"
+        owner: ubuntu
+        group: ubuntu
+        mode: "0644"
+
+    - name: Extract EasyDeploy application
+      ansible.builtin.unarchive:
+        src: "{{ remote_archive }}"
+        dest: "{{ deployment_dir }}"
+        remote_src: true
+        owner: ubuntu
+        group: ubuntu
+
+    - name: Validate Docker Compose configuration
+      ansible.builtin.command:
+        cmd: docker compose -f compose.yaml -f compose.aws.yaml config --quiet
+        chdir: "{{ deployment_dir }}"
+      changed_when: false
+
+    - name: Build and start EasyDeploy services
+      ansible.builtin.command:
+        cmd: docker compose -f compose.yaml -f compose.aws.yaml up -d --build
+        chdir: "{{ deployment_dir }}"
+
+    - name: Wait for EasyDeploy HTTP endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1/health
+        method: GET
+        status_code: 200
+      register: health_result
+      retries: 18
+      delay: 10
+      until: health_result.status | default(0) == 200
+
+    - name: Display deployment result
+      ansible.builtin.debug:
+        msg: "EasyDeploy successfully deployed and health check passed!"
