@@ -95,16 +95,64 @@ pipeline {
                 '''
             }
         }
+
+        stage('Push to Amazon ECR') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'aws-ecr-credentials',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID',
+                        passwordVariable: 'AWS_SECRET_ACCESS_KEY'
+                    )
+                ]) {
+                    sh '''#!/bin/bash
+                        set -euo pipefail
+
+                        ECR_REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+
+                        export AWS_DEFAULT_REGION="$AWS_REGION"
+
+                        DOCKER_CONFIG="$(mktemp -d)"
+                        chmod 700 "$DOCKER_CONFIG"
+                        export DOCKER_CONFIG
+
+                        cleanup() {
+                            docker logout "$ECR_REGISTRY" >/dev/null 2>&1 || true
+                            rm -rf "$DOCKER_CONFIG"
+                        }
+                        trap cleanup EXIT
+
+                        echo "Authenticating with Amazon ECR..."
+
+                        aws ecr get-login-password \
+                            --region "$AWS_REGION" \
+                            | docker login \
+                                --username AWS \
+                                --password-stdin "$ECR_REGISTRY"
+
+                        echo "Pushing security-approved image..."
+                        docker push "$IMAGE_URI"
+
+                        echo "Successfully pushed: $IMAGE_URI"
+                    '''
+                }
+            }
+        }
     }
 
     post {
         success {
-            echo 'Tests passed. Docker image built and Trivy security gate passed.'
-            echo 'Image is ready for the next ECR publishing stage.'
+            echo 'SUCCESS: Tests passed, image built, Trivy gate passed, and image pushed to ECR.'
         }
 
         failure {
-            echo 'Pipeline failed. ECR publishing and deployment were not performed.'
+            echo 'FAILED: Pipeline stopped. A failed security scan prevents ECR publishing.'
+        }
+
+        always {
+            sh '''
+                docker image prune -f || true
+            '''
         }
     }
 }
