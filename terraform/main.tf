@@ -12,7 +12,7 @@ terraform {
 
 # AWS provider configuration
 provider "aws" {
-  region  = var.aws_region
+  region = var.aws_region
 
   # Default tags applied to supported AWS resources
   default_tags {

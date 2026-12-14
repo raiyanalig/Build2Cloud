@@ -27,14 +27,6 @@ resource "aws_security_group" "easydeploy" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
-  # HTTPS access
-  ingress {
-    description = "HTTPS secure web traffic"
-    from_port   = 443
-    to_port     = 443
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
 
   # Allow outbound traffic
   egress {
