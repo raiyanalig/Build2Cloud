@@ -1,0 +1,4 @@
+services:
+  app:
+    image: ${EASYDEPLOY_IMAGE:?EASYDEPLOY_IMAGE must be set}
+    pull_policy: never

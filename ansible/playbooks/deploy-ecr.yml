@@ -1,0 +1,173 @@
+---
+- name: Deploy approved EasyDeploy image from Amazon ECR
+  hosts: easydeploy
+  become: true
+  gather_facts: false
+
+  vars:
+    deployment_dir: /opt/easydeploy
+    aws_region: ap-southeast-2
+    ecr_registry: "671096491414.dkr.ecr.ap-southeast-2.amazonaws.com"
+    compose_files:
+      - compose.yaml
+      - compose.aws.yaml
+      - compose.ecr.yaml
+
+  tasks:
+    - name: Validate image URI
+      ansible.builtin.assert:
+        that:
+          - easydeploy_image is defined
+          - easydeploy_image is match('^671096491414\\.dkr\\.ecr\\.ap-southeast-2\\.amazonaws\\.com/easydeploy:git-[A-Za-z0-9._-]+$')
+        fail_msg: "A valid Trivy-approved EasyDeploy ECR image URI is required."
+
+    - name: Copy ECR Compose override to EC2
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../compose.ecr.yaml"
+        dest: "{{ deployment_dir }}/compose.ecr.yaml"
+        owner: ubuntu
+        group: ubuntu
+        mode: "0644"
+
+    - name: Capture currently deployed application image
+      ansible.builtin.shell:
+        cmd: |
+          container_id=$(docker compose -f compose.yaml -f compose.aws.yaml ps -q app)
+          test -n "$container_id"
+          docker inspect --format '{{ "{{" }}.Image{{ "}}" }}' "$container_id"
+        chdir: "{{ deployment_dir }}"
+      register: previous_image_id
+      changed_when: false
+
+    - name: Save current image as rollback image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - image
+          - tag
+          - "{{ previous_image_id.stdout }}"
+          - easydeploy:rollback
+
+    - name: Deploy approved image
+      block:
+        - name: Obtain ECR authentication password
+          ansible.builtin.command:
+            argv:
+              - /usr/local/bin/aws
+              - ecr
+              - get-login-password
+              - --region
+              - "{{ aws_region }}"
+          register: ecr_password
+          changed_when: false
+          no_log: true
+
+        - name: Authenticate Docker with ECR
+          ansible.builtin.command:
+            argv:
+              - docker
+              - login
+              - --username
+              - AWS
+              - --password-stdin
+              - "{{ ecr_registry }}"
+            stdin: "{{ ecr_password.stdout }}"
+            stdin_add_newline: false
+          no_log: true
+
+        - name: Pull approved image from ECR
+          ansible.builtin.command:
+            argv:
+              - docker
+              - pull
+              - "{{ easydeploy_image }}"
+
+        - name: Remove temporary ECR Docker login
+          ansible.builtin.command:
+            argv:
+              - docker
+              - logout
+              - "{{ ecr_registry }}"
+          changed_when: false
+
+        - name: Start approved application image
+          ansible.builtin.command:
+            argv:
+              - docker
+              - compose
+              - -f
+              - compose.yaml
+              - -f
+              - compose.aws.yaml
+              - -f
+              - compose.ecr.yaml
+              - up
+              - -d
+              - --no-build
+              - app
+            chdir: "{{ deployment_dir }}"
+          environment:
+            EASYDEPLOY_IMAGE: "{{ easydeploy_image }}"
+
+        - name: Wait for new application health check
+          ansible.builtin.uri:
+            url: http://127.0.0.1/health
+            method: GET
+            status_code: 200
+          register: health_result
+          retries: 18
+          delay: 10
+          until: health_result.status | default(0) == 200
+
+      rescue:
+        - name: Remove any remaining ECR login
+          ansible.builtin.command:
+            argv:
+              - docker
+              - logout
+              - "{{ ecr_registry }}"
+          failed_when: false
+          changed_when: false
+
+        - name: Roll back to previous application image
+          ansible.builtin.command:
+            argv:
+              - docker
+              - compose
+              - -f
+              - compose.yaml
+              - -f
+              - compose.aws.yaml
+              - -f
+              - compose.ecr.yaml
+              - up
+              - -d
+              - --no-build
+              - app
+            chdir: "{{ deployment_dir }}"
+          environment:
+            EASYDEPLOY_IMAGE: easydeploy:rollback
+
+        - name: Verify rollback health
+          ansible.builtin.uri:
+            url: http://127.0.0.1/health
+            method: GET
+            status_code: 200
+          register: rollback_health
+          retries: 12
+          delay: 5
+          until: rollback_health.status | default(0) == 200
+
+        - name: Report deployment failure
+          ansible.builtin.fail:
+            msg: "New deployment failed its health check. Previous application image was restored successfully."
+
+      always:
+        - name: Ensure ECR session is logged out
+          ansible.builtin.command:
+            argv:
+              - docker
+              - logout
+              - "{{ ecr_registry }}"
+          failed_when: false
+          changed_when: false

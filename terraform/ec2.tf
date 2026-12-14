@@ -44,6 +44,7 @@ resource "aws_instance" "easydeploy" {
   ]
 
   key_name                    = var.key_pair_name
+  iam_instance_profile        = aws_iam_instance_profile.easydeploy.name
   associate_public_ip_address = true
 
   # Require IMDSv2 for improved instance metadata security
@@ -63,5 +64,10 @@ resource "aws_instance" "easydeploy" {
 
   tags = {
     Name = "${lower(var.project_name)}-${var.environment}-server"
+  }
+
+  # Preserve the existing EC2 instance when a newer AMI is published.
+  lifecycle {
+    ignore_changes = [ami]
   }
 }

@@ -12,7 +12,6 @@ terraform {
 
 # AWS provider configuration
 provider "aws" {
-  profile = "easydeploy-terraform"
   region  = var.aws_region
 
   # Default tags applied to supported AWS resources
