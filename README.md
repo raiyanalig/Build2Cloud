@@ -1,520 +1,425 @@
-# Build2Cloud
+# EasyDeploy - Automated Application Deployment and Monitoring
 
-### Automated Application Deployment and Monitoring System
+EasyDeploy is a learning-focused DevOps/DevSecOps project that builds, scans, publishes, deploys, and monitors a containerized Flask application on AWS. Terraform manages cloud infrastructure, Jenkins orchestrates CI/CD, Trivy enforces a container vulnerability gate, Amazon ECR stores versioned images, and Ansible deploys approved images to EC2 with a health check and rollback path.
 
-EasyDeploy is a learning-focused **DevSecOps project** that automates the process of building, securing, deploying, and monitoring a containerized application on AWS.
+> **Implementation status:** The core CI/CD flow, ECR-to-EC2 deployment, Prometheus/Grafana application monitoring, and a deliberate rollback test have been completed and verified. See [Verified implementation](#verified-implementation) and [Known limitations](#known-limitations) for the exact scope. This project does not currently configure a GitHub webhook, HTTPS/TLS, or host-level metrics collection.
 
-The project uses **Terraform** to provision cloud infrastructure, **Ansible** to configure the application server, and **Jenkins** to automate the CI/CD pipeline. The application is packaged with **Docker**, scanned with **Trivy**, stored in **Amazon ECR**, and deployed to an **Amazon EC2** instance. **Prometheus** and **Grafana** provide infrastructure and application monitoring.
+## Contents
 
-In addition to the reference project's core workflow, EasyDeploy is planned to include deployment health checks, automatic rollback to the previous working image when a release fails, restricted infrastructure access, and deployment history.
+- [Overview](#overview)
+- [Architecture](#architecture)
+- [Technology stack](#technology-stack)
+- [Verified implementation](#verified-implementation)
+- [CI/CD workflow](#cicd-workflow)
+- [Repository layout](#repository-layout)
+- [Prerequisites](#prerequisites)
+- [Local development](#local-development)
+- [AWS configuration and Terraform](#aws-configuration-and-terraform)
+- [Ansible deployment](#ansible-deployment)
+- [Jenkins setup and execution](#jenkins-setup-and-execution)
+- [Monitoring](#monitoring)
+- [Security design](#security-design)
+- [Rollback behavior](#rollback-behavior)
+- [Troubleshooting](#troubleshooting)
+- [Known limitations](#known-limitations)
+- [Future improvements](#future-improvements)
 
-> **Project status:** This README describes the intended design and implementation plan. Features should be marked as completed only after they have been implemented and tested.
+## Overview
 
----
+A typical manual deployment requires developers to test code, build a container, publish it, connect to a server, update the application, and verify that the new release works. EasyDeploy automates these repetitive steps and keeps the image tag tied to the source commit and Jenkins build.
 
-## Table of Contents
+The project uses a small Flask application with `/`, `/health`, and `/metrics` endpoints. Nginx is the public HTTP entry point and proxies requests to the Flask/Gunicorn container. Prometheus scrapes the application metrics endpoint, while Grafana presents an application observability dashboard.
 
-1. Project Overview
-2. Key Features
-3. Technology Stack
-4. System Architecture
-5. CI/CD Workflow
-6. How the Main Tools Work Together
-7. Repository Structure
-8. Getting Started
-9. Configuration
-10. Security Considerations
-11. Deployment Verification and Rollback
-12. Monitoring
-13. Implementation Roadmap
-14. Future Improvements
-15. References
+Terraform provisions the AWS resources separately from application releases. Jenkins runs the CI/CD pipeline. After the image passes tests and the Trivy policy, Jenkins publishes it to ECR and invokes the Ansible deployment playbook over SSH.
 
----
-
-## 1. Project Overview
-
-In a manual deployment process, a developer may need to build an application, prepare a server, copy files, configure dependencies, start the application, and check whether it is working. Repeating these steps for every code change takes time and can introduce configuration mistakes.
-
-EasyDeploy aims to automate this workflow.
-
-When a developer pushes an approved code change to GitHub, Jenkins starts the pipeline. The pipeline tests the application, builds a Docker image, scans it for vulnerabilities, and publishes an approved image to Amazon ECR. Ansible then deploys the selected image to the EC2 application server.
-
-A health check verifies the new release. If the release fails its health check, the deployment process is designed to restore the previous working image.
-
-Terraform is used separately to create and update AWS infrastructure. It does not need to recreate infrastructure for every application code change.
-
-## 2. Key Features
-
-### Core DevOps Features
-
-- **Infrastructure as Code:** Provision AWS resources using reusable Terraform configurations.
-- **Configuration Automation:** Configure EC2 servers using Ansible playbooks and roles.
-- **Continuous Integration:** Trigger Jenkins builds from GitHub changes.
-- **Containerization:** Package the Flask application and its dependencies using Docker.
-- **Image Registry:** Store versioned application images in Amazon Elastic Container Registry (ECR).
-- **Deployment Automation:** Use Ansible to pull and deploy the selected image to EC2.
-- **Security Scanning:** Scan container images with Trivy before deployment.
-- **Monitoring:** Collect metrics with Prometheus and display dashboards using Grafana.
-
-### Unique Features and Enhancements
-
-- **Enforced Security Gate:** Configure Trivy so that vulnerabilities above the selected severity threshold cause the pipeline to fail.
-- **Deployment Health Check:** Check an application's health endpoint after deploying a new image.
-- **Automatic Rollback:** Restore the previous known-good image if the new deployment does not become healthy within the configured retry period.
-- **Restricted Infrastructure Access:** Limit SSH access to approved IP addresses and use least-privilege IAM permissions.
-- **Reverse Proxy:** Use Nginx as the public entry point and forward requests to the application container.
-- **Deployment History:** Record the deployed image tag, build number, timestamp, and deployment result.
-- **Application-Level Monitoring:** Track request counts, response times, and application errors in addition to server metrics.
-
-## 3. Technology Stack
-
-| Technology | Purpose |
-|---|---|
-| Python / Flask | Sample web application and health endpoint |
-| Git / GitHub | Source-code version control |
-| Jenkins | CI/CD orchestration |
-| Docker | Application containerization |
-| Terraform | AWS infrastructure provisioning |
-| Ansible | Server configuration and application deployment |
-| AWS EC2 | Hosts the application container |
-| Amazon ECR | Stores versioned Docker images |
-| Trivy | Container image vulnerability scanning |
-| Ansible Vault / Jenkins Credentials | Protects deployment secrets |
-| Nginx | Reverse proxy |
-| Prometheus | Metrics collection |
-| Grafana | Metrics dashboards and visualization |
-
-## 4. System Architecture
-
-The following diagram represents the proposed target architecture.
-
-Terraform provisions the AWS infrastructure, Ansible configures and deploys to the application server, and Jenkins manages the CI/CD pipeline.
-
-### Architecture Flowchart
+## Architecture
 
 ```mermaid
-flowchart TB
-    subgraph SOURCE["🚀 01 · Launchpad"]
-        DEV@{ shape: person, label: "Developer" }
-        GIT@{ shape: docs, label: "GitHub Repository" }
-        DEV -->|Push code| GIT
+flowchart TD
+    Dev[Developer] -->|Push source| GitHub[GitHub repository]
+    GitHub -->|Manual Jenkins job checkout| Jenkins[Jenkins on local WSL]
+    Jenkins --> Tests[Unit tests]
+    Tests --> Build[Build Docker image]
+    Build --> Trivy{Trivy HIGH/CRITICAL gate}
+    Trivy -->|Pass| ECR[Amazon ECR]
+    Trivy -->|Fail| Stop[Stop pipeline]
+    ECR -->|Pull image| EC2[EC2 application host]
+    Jenkins -->|SSH + Ansible| EC2
+    subgraph Runtime[EC2 Docker Compose runtime]
+        Nginx[Nginx :80] --> Flask[Flask / Gunicorn :5000]
+        Prom[Prometheus :9090 localhost only]
+        Grafana[Grafana :3000 localhost only]
+        Flask -->|/metrics| Prom
+        Prom --> Grafana
     end
-
-    subgraph CI["🛠️ 02 · Build & Security Forge"]
-        JENKINS["Jenkins CI/CD Pipeline"]
-        TEST["🧪 Run Automated Tests"]
-        BUILD["📦 Build Docker Image"]
-        SCAN{"🛡️ Trivy Scan<br/>Passes security policy?"}
-        PUSH["Push Versioned Image"]
-        FAIL(["⛔ Pipeline Stopped"])
-
-        JENKINS --> TEST --> BUILD --> SCAN
-        SCAN -->|Pass| PUSH
-        SCAN -->|Fail| FAIL
-    end
-
-    GIT -->|Webhook| JENKINS
-    PUSH --> ECR[("📦 Amazon ECR<br/>Versioned Images")]
-
-    subgraph AWS["☁️ 03 · AWS Deployment Deck"]
-        TF{{"Terraform"}}
-        INFRA["EC2 / IAM / Security Groups / Network"]
-        ANSIBLE[["Ansible Deployment Playbook"]]
-
-        subgraph RUNTIME["Application Runtime"]
-            APPHOST["🖥️ EC2 Application Server"]
-            NGINX["Nginx Reverse Proxy"]
-            APP["Flask Application Container"]
-            APPHOST --> NGINX --> APP
-        end
-
-        TF -.->|Provision| INFRA
-        INFRA --> APPHOST
-        ANSIBLE -->|Configure and deploy| APPHOST
-    end
-
-    ECR ==>|Pull approved image| APPHOST
-    JENKINS -.->|Execute deployment playbook| ANSIBLE
-
-    subgraph VERIFY["🩺 04 · Flight Check & Recovery"]
-        HEALTH{"Health Check<br/>Application healthy?"}
-        SUCCESS(["✅ Deployment Successful"])
-        ROLLBACK["↩️ Restore Previous Image"]
-
-        HEALTH -->|Healthy| SUCCESS
-        HEALTH -->|Unhealthy| ROLLBACK
-    end
-
-    APP --> HEALTH
-    ROLLBACK -->|Redeploy previous version| APPHOST
-
-    subgraph OBSERVE["📡 05 · Mission Control"]
-        METRICS["Node Exporter / Application Metrics"]
-        PROM[("Prometheus")]
-        GRAFANA@{ shape: display, label: "Grafana Dashboards" }
-        METRICS -.-> PROM -.-> GRAFANA
-    end
-
-    APPHOST -.->|Telemetry| METRICS
+    EC2 --> Runtime
+    Flask --> Health{Health check}
+    Health -->|HTTP 200| Success[Deployment verified]
+    Health -->|Failure| Rollback[Restore previous image]
+    Rollback --> Health
+    Terraform[Terraform] -.->|Provision and manage| EC2
+    Terraform -.->|Provision| ECR
 ```
 
-## 5. CI/CD Workflow
+**Release path:** GitHub → Jenkins checkout/tests/build → Trivy scan → ECR push → Ansible over SSH → EC2 pulls image → Docker Compose updates the app → `/health` verification. If deployment operations fail, the Ansible playbook attempts to restore the previous local image and verifies its health.
 
-The intended application release process works as follows:
+Terraform is run as an infrastructure-management activity; it is not run for every application deployment.
 
-1. A developer commits and pushes code to GitHub.
-2. A GitHub webhook notifies Jenkins that a change is available.
-3. Jenkins checks out the repository and prepares the build environment.
-4. Jenkins executes automated application tests.
-5. Jenkins builds a Docker image and tags it with a unique identifier, such as the Jenkins build number or Git commit SHA.
-6. Trivy scans the image. If the configured security policy is not met, the pipeline stops.
-7. Jenkins authenticates to Amazon ECR using an approved AWS identity and pushes the image.
-8. Jenkins starts the Ansible deployment playbook and passes the image tag to it.
-9. Ansible connects to the EC2 host, pulls the selected image, and deploys the container.
-10. The deployment process checks the application's health endpoint.
-11. If the new release is healthy, the deployment is recorded as successful.
-12. If the release fails, the process attempts to restore the previous known-good image and records the failure.
-13. Prometheus collects configured metrics and Grafana displays dashboards.
+## Technology stack
 
+| Technology | Role in EasyDeploy |
+|---|---|
+| Python / Flask | Sample web application and health/metrics endpoints |
+| pytest | Automated application tests |
+| Docker / Docker Compose | Container build and multi-service runtime |
+| Nginx | HTTP reverse proxy to the Flask application |
+| Jenkins | CI/CD pipeline orchestration |
+| Trivy | Container image vulnerability scanning gate |
+| Amazon ECR | Private registry for tagged application images |
+| Amazon EC2 | Application and monitoring host |
+| Terraform | AWS infrastructure as code |
+| Ansible | EC2 configuration, deployment, health check, rollback |
+| Prometheus | Application metrics collection |
+| Grafana | Observability dashboard |
 
-## 6. How the Main Tools Work Together
+## Verified implementation
 
-### Terraform and Ansible
+The following behaviors have been exercised in the project environment:
 
-Terraform creates or updates infrastructure such as EC2 instances, IAM permissions, security groups, and ECR repositories.
+- Jenkins completed the pipeline stages: Checkout, Unit Tests, Build Docker Image, Trivy Security Gate, Push to Amazon ECR, and Deploy to EC2.
+- The deployed image was confirmed on EC2 with a tag in the form `git-<12-character-commit>-build-<build-number>`.
+- The application health endpoint returned HTTP 200 and `{"application":"EasyDeploy","status":"healthy"}` after deployment.
+- The Prometheus target `app:5000` reported `up`, and Prometheus returned `up{job="easydeploy"} = 1`.
+- The Flask `/metrics` endpoint exposed `flask_http_request_total` and `flask_http_request_duration_seconds` metrics.
+- Grafana health returned a healthy database response, and the EasyDeploy dashboard displayed data when opened with a current time range.
+- A deliberate deployment attempt with a nonexistent ECR tag caused the expected pull failure; the Ansible rescue path restored the previous image and its health check passed.
+- Terraform plan validation confirmed the existing infrastructure matched the configuration after the SSH source CIDR was updated. No EC2 replacement was applied.
 
-Ansible configures the operating system, installs the required dependencies, and deploys the application.
+These are environment-specific verification results, not a guarantee that a fresh AWS account has already been provisioned.
 
-Terraform manages cloud infrastructure, whereas Ansible manages server configuration and deployment tasks.
+## CI/CD workflow
 
-### Jenkins and Docker
+The root `Jenkinsfile` defines these stages:
 
+1. **Checkout** — checks out the configured GitHub branch and derives the 12-character Git commit identifier.
+2. **Unit Tests** — creates an isolated Python virtual environment, installs development requirements, and runs pytest.
+3. **Build Docker Image** — builds a `linux/amd64` image using Docker Buildx.
+4. **Trivy Security Gate** — scans the image with `--severity HIGH,CRITICAL --exit-code 1`. Findings at the configured severity threshold stop the pipeline.
+5. **Push to Amazon ECR** — authenticates using the Jenkins `aws-ecr-credentials` credential and pushes the versioned image.
+6. **Deploy to EC2** — uses the Jenkins `easydeploy-ec2-ssh` SSH credential, creates a temporary Ansible inventory for the supplied `DEPLOY_HOST`, and runs `ansible/playbooks/deploy-ecr.yml` with the exact image URI produced by that build.
 
-Jenkins automates the build and test stages. Docker packages the application and its runtime dependencies into an image.
-
-Each release uses an identifiable image tag so that a previous version can be selected for rollback.
-
-### Trivy and Amazon ECR
-
-Trivy scans the Docker image against the configured security policy.
-
-Only images that pass the policy should proceed to publishing and deployment.
-
-Amazon ECR stores the approved, versioned images.
-
-### Ansible and EC2
-
-Ansible connects to the EC2 application host and performs deployment tasks.
-
-It pulls the image tag supplied by Jenkins, updates the running container, and performs the configured health check.
-
-### Prometheus and Grafana
-
-Prometheus collects configured metrics from the application host and instrumented application endpoints.
-
-Grafana uses Prometheus as a data source to display monitoring dashboards.
-
-## 7. Repository Structure
-
-The proposed repository structure is:
+Image tag format:
 
 ```text
-EasyDeploy/
-│
-├── app/
-│   ├── app.py
-│   ├── requirements.txt
-│   └── tests/
-│
+git-<12-character-commit-sha>-build-<jenkins-build-number>
+```
+
+The pipeline uses Jenkins credentials; access keys and private SSH keys must not be placed in the Jenkinsfile or repository.
+
+### Triggering the pipeline
+
+The Jenkins controller is currently run locally in WSL/Docker Desktop and is accessed at `http://localhost:8081`. Open the `EasyDeploy-CI` job and select **Build with Parameters**. Set `DEPLOY_HOST` to the current public IPv4 address of the EC2 instance, then start the build.
+
+> A GitHub webhook is **not configured**. A repository push does not currently trigger Jenkins automatically; the job is started manually from the Jenkins UI.
+
+## Repository layout
+
+```text
+Build2Cloud/
+├── app/                         # Flask application, requirements, tests
 ├── docker/
-│   ├── Dockerfile
-│   └── nginx/
-│       └── default.conf
-│
+│   ├── Dockerfile               # Multi-stage application image build
+│   ├── entrypoint.sh            # Container startup / Prometheus multiprocess setup
+│   ├── gunicorn.conf.py         # Gunicorn configuration
+│   └── nginx/                   # Nginx reverse-proxy configuration
 ├── terraform/
-│   ├── main.tf
-│   ├── variables.tf
-│   ├── outputs.tf
-│   └── modules/
-│
+│   ├── main.tf                  # Terraform/AWS provider configuration
+│   ├── variables.tf             # Region, instance, key pair, SSH CIDR variables
+│   ├── ec2.tf                   # Ubuntu EC2 instance and data sources
+│   ├── security_group.tf        # SSH, HTTP and HTTPS ingress rules
+│   ├── ecr.tf                   # ECR repository and lifecycle policy
+│   ├── iam.tf                   # EC2 role, ECR pull policy and instance profile
+│   └── outputs.tf               # Instance and ECR outputs
 ├── ansible/
-│   ├── inventory/
-│   ├── playbooks/
-│   ├── roles/
-│   └── group_vars/
-│
+│   ├── inventory/hosts.ini      # Local-only inventory; ignored by Git
+│   └── playbooks/
+│       ├── setup.yml            # EC2 Docker/runtime setup
+│       ├── deploy.yml           # Archive-based deployment playbook
+│       └── deploy-ecr.yml       # ECR image deployment with health/rollback
 ├── jenkins/
-│   └── Jenkinsfile
-│
+│   └── Dockerfile               # Jenkins image with Docker, Trivy, AWS CLI, Ansible
 ├── monitoring/
-│   ├── prometheus/
-│   └── grafana/
-│
-├── scripts/
-│   ├── health-check.sh
-│   └── rollback.sh
-│
-├── docs/
-│
-├── .gitignore
+│   ├── prometheus/              # Prometheus scrape configuration
+│   └── grafana/                 # Datasource, dashboard provisioning and dashboard JSON
+├── compose.yaml                 # Local multi-service Compose stack
+├── compose.aws.yaml             # AWS port-binding overrides
+├── compose.ecr.yaml             # ECR image override used by Ansible
+├── compose.jenkins.yaml         # Local Jenkins controller service
+├── Jenkinsfile                  # CI/CD pipeline
 └── README.md
 ```
 
-The structure may change as implementation progresses.
+## Prerequisites
 
-## 8. Getting Started
+For the documented workflow, prepare:
 
-### Prerequisites
+- Windows 11 with Ubuntu WSL2 (or a compatible Linux host).
+- Git and access to the GitHub repository.
+- Docker Desktop with WSL integration, Docker CLI, Compose and Buildx.
+- Python 3 and a virtual environment for local tests.
+- Terraform CLI and an authenticated AWS CLI profile.
+- Ansible on the WSL host.
+- An AWS account with permission to manage the Terraform resources and ECR repository.
+- An EC2 key pair and a matching local private key.
+- A Jenkins controller with the pipeline, Git, Credentials Binding and SSH Agent plugins.
 
-Install or prepare the following tools:
+Versions and package details may change. Use the versions installed in the environment being configured and review official release documentation when upgrading tools.
 
-- Git
-- Docker Engine and Docker Compose plugin
-- Python 3 and pip
-- Terraform CLI
-- Ansible
-- Jenkins with the required pipeline and credentials configuration
-- AWS account and AWS CLI
-- An AWS IAM identity with the required deployment permissions
+## Local development
 
-### Step 1: Clone the Repository
-
-```bash
-git clone <YOUR_GITHUB_REPOSITORY_URL>
-
-cd EasyDeploy
-```
-
-Replace the placeholder with your repository URL.
-
-### Step 2: Run the Flask Application Locally
-
-After creating the Flask application and its dependencies:
+From the repository root:
 
 ```bash
-cd app
-
 python3 -m venv .venv
-
 source .venv/bin/activate
-
-pip install -r requirements.txt
-
-python app.py
+pip install -r app/requirements-dev.txt
+PYTHONPATH="$PWD" python -m pytest -q app/tests
 ```
 
-Add and test an application health endpoint such as `/health` before using it for deployment verification.
-
-### Step 3: Build and Run Docker Image
-
-After creating the Dockerfile:
+Start the local application and monitoring stack:
 
 ```bash
-docker build -t easydeploy-app:local -f docker/Dockerfile .
-
-docker run --rm -p 5000:5000 easydeploy-app:local
+docker compose up -d --build
 ```
 
-Adjust the build context, Dockerfile location, and port mapping according to the final configuration.
+Typical local endpoints:
 
-### Step 4: Provision AWS Infrastructure
-
-Configure AWS credentials using an appropriate IAM identity.
-
-Then execute:
-
-```bash
-cd terraform
-
-terraform init
-
-terraform fmt -check
-
-terraform validate
-
-terraform plan
-
-terraform apply
-```
-
-Review the planned resources and estimated AWS charges before approving `terraform apply`.
-
-### Step 5: Configure the Server Using Ansible
-
-Update the Ansible inventory with the EC2 host, SSH user, and approved SSH key reference.
-
-Check connectivity:
-
-```bash
-cd ../ansible
-
-ansible-inventory -i inventory/hosts.ini --list
-
-ansible all -i inventory/hosts.ini -m ping
-```
-
-Perform a dry run:
-
-```bash
-ansible-playbook -i inventory/hosts.ini playbooks/configure-server.yml --check
-```
-
-Review the output before applying the playbook without `--check`.
-
-### Step 6: Configure Jenkins Pipeline
-
-Create a Jenkins Pipeline job pointing to the repository's Jenkinsfile.
-
-Configure:
-
-- GitHub webhook.
-- Jenkins credentials.
-- AWS authentication.
-- Docker build and testing stages.
-- Trivy security scanning.
-- ECR image publishing.
-- Ansible deployment.
-
-Do not store passwords, access keys, or private keys directly inside the Jenkinsfile.
-
-## 9. Configuration
-
-Create environment-specific configuration using example files.
-
-For example:
-
-```env
-AWS_REGION=<aws-region>
-
-ECR_REPOSITORY=<ecr-repository-name>
-
-APP_IMAGE_TAG=<unique-image-tag>
-
-APP_PORT=<application-port>
-
-HEALTHCHECK_URL=<application-health-url>
-```
-
-These are illustrative variable names. The actual names must match the final application and pipeline configuration.
-
-Store sensitive values in Jenkins Credentials, Ansible Vault, or appropriate AWS identity mechanisms.
-
-Commit only safe example files such as `.env.example`. Never commit actual environment files containing secrets, private keys, or cloud credentials.
-
-## 10. Security Considerations
-
-- Use least-privilege IAM policies.
-- Prefer EC2 instance roles instead of storing long-lived AWS access keys on servers.
-- Restrict SSH access to approved administrative IP addresses.
-- Use AWS Systems Manager Session Manager where appropriate.
-- Expose only the required network ports.
-- Keep the Flask container port private behind Nginx where possible.
-- Store sensitive information in Jenkins Credentials or Ansible Vault.
-- Scan Docker images using Trivy before deployment.
-- Configure security scans to return a non-zero exit code when the selected severity threshold is exceeded.
-- Review Terraform plans before applying infrastructure changes.
-- Keep passwords, tokens, and private keys out of logs and source code.
-
-## 11. Deployment Verification and Automatic Rollback
-
-One of the main improvements in EasyDeploy is automated deployment verification and recovery.
-
-The planned deployment process keeps track of the currently running image tag before replacing the container.
-
-After deployment, the application health endpoint is checked several times using a configured retry interval and timeout.
-
-**Successful deployment:**
-
-- The application responds successfully.
-- The new image becomes the current version.
-- The deployment is recorded as successful.
-
-**Failed deployment:**
-
-- The health check detects application failure.
-- The deployment process attempts to restore the previous working image.
-- The rollback result is recorded.
-- Jenkins reports the deployment failure.
-
-This functionality must be implemented and tested with both successful and deliberately failing deployments before it is considered complete.
-
-## 12. Monitoring
-
-EasyDeploy uses Prometheus and Grafana to monitor infrastructure and application health.
-
-### Monitoring Components
-
-| Component | Responsibility |
+| Service | URL |
 |---|---|
-| Node Exporter | Collects server-level metrics |
-| Prometheus | Scrapes and stores metrics |
-| Grafana | Creates monitoring dashboards |
-| Flask Metrics | Exposes application-level metrics |
+| Application through Nginx | `http://localhost:8080/` |
+| Application health | `http://localhost:8080/health` |
+| Prometheus | `http://localhost:9090` |
+| Grafana | `http://localhost:3000` |
 
-### Metrics to Monitor
+Stop the local stack with:
 
-- CPU utilization.
-- Memory utilization.
-- Disk usage.
-- Network traffic.
-- Application request count.
-- API response time.
-- HTTP error count.
-- Application availability.
-- Container status.
+```bash
+docker compose down
+```
 
-These dashboards should help identify infrastructure problems, application failures, and deployment-related issues.
+To retain Grafana's persistent data, do not add `-v` unless you intentionally want to remove named volumes.
 
-## 13. Implementation Roadmap
+## AWS configuration and Terraform
 
-- [ ] Create Flask application and automated tests.
-- [ ] Add an application health endpoint.
-- [ ] Containerize application using Docker.
-- [ ] Create AWS infrastructure using Terraform.
-- [ ] Configure EC2 servers using Ansible.
-- [ ] Integrate GitHub webhook with Jenkins.
-- [ ] Implement Docker image build and ECR publishing.
-- [ ] Integrate Trivy security scanning.
-- [ ] Implement enforced security gates.
-- [ ] Automate application deployment through Ansible.
-- [ ] Implement deployment health checks.
-- [ ] Implement automatic rollback.
-- [ ] Configure Nginx reverse proxy.
-- [ ] Configure Prometheus and Grafana.
-- [ ] Add application-level monitoring.
-- [ ] Implement deployment history.
-- [ ] Test failure scenarios and recovery procedures.
-- [ ] Prepare project documentation and architecture diagrams.
+### Configure local-only values
 
-## 14. Future Improvements
+Create `terraform/terraform.tfvars` locally. This file is ignored by Git and must not be committed. Example values (replace placeholders with your own existing AWS key-pair name and current public IPv4 address):
 
-Possible future extensions include:
+```hcl
+aws_region       = "ap-southeast-2"
+project_name     = "EasyDeploy"
+environment      = "dev"
+instance_type    = "t3.micro"
+key_pair_name    = "<your-existing-ec2-key-pair-name>"
+ssh_allowed_cidr = "<your-current-public-ip>/32"
+```
 
-- Blue-green deployment.
-- Canary deployment.
-- HTTPS with automated certificate renewal.
-- Centralized log collection.
-- Dependency and secret scanning.
-- Infrastructure policy checks.
-- Automated backup and disaster recovery.
-- Kubernetes-based deployment.
-- Helm and ArgoCD integration.
+The SSH CIDR should be restricted to the administrator's current public IPv4 address with `/32`; do not use `0.0.0.0/0` for SSH.
 
-## 15. References
+Authenticate the AWS CLI using your configured profile. For example:
 
-1. [Terraform Documentation](https://developer.hashicorp.com/terraform/docs)
-2. [Ansible Documentation](https://docs.ansible.com/)
-3. [Jenkins Documentation](https://www.jenkins.io/doc/)
-4. [Docker Documentation](https://docs.docker.com/)
-5. [Amazon EC2 Documentation](https://docs.aws.amazon.com/ec2/)
-6. [Amazon ECR Documentation](https://docs.aws.amazon.com/ecr/)
-7. [Trivy Documentation](https://trivy.dev/latest/docs/)
-8. [Prometheus Documentation](https://prometheus.io/docs/)
-9. [Grafana Documentation](https://grafana.com/docs/)
-10. [Flask Documentation](https://flask.palletsprojects.com/)
-11. [Nginx Documentation](https://nginx.org/en/docs/)
+```bash
+aws sts get-caller-identity --profile <your-aws-profile>
+```
 
----
+Confirm the account and region are correct before running Terraform. The Terraform AWS provider reads the standard AWS environment/profile configuration; pass the intended profile with `AWS_PROFILE` when needed.
 
-**Note:** EasyDeploy is an educational DevOps/DevSecOps implementation. Production use would require additional security reviews, resilience testing, capacity planning, backup and recovery validation, and operational controls.
+### Validate and review
+
+Run from the repository root:
+
+```bash
+terraform -chdir=terraform init
+terraform -chdir=terraform fmt -check
+terraform -chdir=terraform validate
+AWS_PROFILE=<your-aws-profile> terraform -chdir=terraform plan
+```
+
+Review the complete plan before approving any infrastructure changes. In particular, check whether the plan proposes replacing or destroying an existing EC2 instance. Do not apply a plan that contains an unexpected replacement or destruction.
+
+Apply only after reviewing the plan and confirming the target AWS account:
+
+```bash
+AWS_PROFILE=<your-aws-profile> terraform -chdir=terraform apply
+```
+
+The EC2 resource currently has `lifecycle { ignore_changes = [ami] }` to avoid replacing the existing instance simply because the latest Ubuntu AMI data source changes. Plan an AMI upgrade deliberately rather than removing this protection casually.
+
+Useful outputs:
+
+```bash
+terraform -chdir=terraform output -raw public_ip
+terraform -chdir=terraform output -raw ecr_repository_url
+```
+
+Terraform state, `.tfvars`, credentials, and private keys are local/private artifacts and must stay out of Git.
+
+## Ansible deployment
+
+The private inventory file `ansible/inventory/hosts.ini` is created locally and ignored by Git. A typical inventory entry is:
+
+```ini
+[easydeploy]
+ec2-server ansible_host=<EC2_PUBLIC_IP> ansible_user=ubuntu ansible_ssh_private_key_file=~/.ssh/easydeploy-ec2
+```
+
+Test connectivity:
+
+```bash
+ansible easydeploy -i ansible/inventory/hosts.ini -m ping
+```
+
+The ECR deployment playbook expects the EC2 host to have been prepared with Docker Compose and to contain the deployment files under `/opt/easydeploy`.
+
+Deploy a specific image already published to ECR:
+
+```bash
+ansible-playbook \
+  -i ansible/inventory/hosts.ini \
+  ansible/playbooks/deploy-ecr.yml \
+  -e "easydeploy_image=<ECR_REPOSITORY_URI>:<EXISTING_IMAGE_TAG>"
+```
+
+The image URI must be a tag in the configured EasyDeploy ECR repository using the expected `git-...` tag format. The EC2 instance role supplies ECR pull permissions; no long-lived AWS access key should be stored on the instance.
+
+## Jenkins setup and execution
+
+The local Jenkins controller is defined by `compose.jenkins.yaml` and the custom image in `jenkins/Dockerfile`. It is bound locally at `http://localhost:8081`; keep this controller local-only unless you separately configure a secure, authenticated remote-access design.
+
+Configure the following Jenkins credentials (IDs are referenced by the Jenkinsfile):
+
+| Credential ID | Jenkins kind | Purpose |
+|---|---|---|
+| `aws-ecr-credentials` | Username with password | AWS identity used by Jenkins to authenticate and push to ECR |
+| `easydeploy-ec2-ssh` | SSH Username with private key | SSH access to EC2; username is `ubuntu` |
+
+Do not paste credential contents into source code, build parameters, console output, or this README.
+
+The Jenkins job should be configured as a Pipeline from SCM pointing at this repository's `main` branch and the root `Jenkinsfile`. Run **Build with Parameters** and supply `DEPLOY_HOST` as the EC2 instance's current public IPv4 address. Jenkins derives the image tag from the checked-out commit and build number, then passes that exact URI to Ansible.
+
+The Jenkins controller has Docker socket access in this local development arrangement. Access to the controller and the host Docker daemon should therefore be restricted to trusted administrators and trusted pipeline code.
+
+## Monitoring
+
+Prometheus scrapes the Flask application's `/metrics` endpoint at `app:5000` on the Compose network. The instrumented metrics include:
+
+- `flask_http_request_total` — HTTP request counter, with method and status labels.
+- `flask_http_request_duration_seconds` — request-duration histogram, including bucket, sum and count series.
+
+The provisioned Grafana dashboard displays five application-focused panels:
+
+1. Total Requests
+2. Requests per Second
+3. P95 Request Latency
+4. HTTP Error Rate
+5. Application Health
+
+The dashboard defaults to the last six hours and refreshes every 15 seconds. For a current view, use a rolling range such as **Last 6 hours** rather than a fixed historical date range.
+
+On the AWS Compose configuration, Prometheus and Grafana bind to EC2 localhost rather than the public interface. Use SSH tunnels from WSL to access them:
+
+```bash
+# Grafana on local port 3001 (use another free local port if needed)
+ssh -i ~/.ssh/easydeploy-ec2 -N \
+  -L 3001:127.0.0.1:3000 \
+  ubuntu@<EC2_PUBLIC_IP>
+```
+
+Then open `http://localhost:3001` in a browser. The Grafana credentials are those configured for the deployment; do not store them in Git.
+
+To access Prometheus as well, use a second tunnel (choose an unused local port):
+
+```bash
+ssh -i ~/.ssh/easydeploy-ec2 -N \
+  -L 9091:127.0.0.1:9090 \
+  ubuntu@<EC2_PUBLIC_IP>
+```
+
+Then open `http://localhost:9091`.
+
+## Security design
+
+- **SSH ingress:** Terraform configures SSH ingress from `ssh_allowed_cidr`; use a single trusted IPv4 `/32` and update it if your ISP address changes.
+- **EC2 ECR access:** The EC2 instance profile grants ECR authentication and pull actions limited to the EasyDeploy repository.
+- **Jenkins ECR access:** Jenkins uses a dedicated credential for publishing to ECR; keep it in Jenkins Credentials and rotate it according to your security process.
+- **Image security gate:** Trivy is configured to fail the pipeline for HIGH and CRITICAL findings.
+- **Application container:** The application image uses a non-root runtime user and a multi-stage build.
+- **Monitoring exposure:** Prometheus and Grafana bind to `127.0.0.1` on the AWS host and are reached through SSH tunnels.
+- **Secrets:** Terraform variable files, Terraform state, local Ansible inventory and SSH private keys are excluded from Git.
+- **Infrastructure safety:** Review Terraform plans carefully; do not apply unexpected EC2 replacements or destructive operations.
+
+## Rollback behavior
+
+`ansible/playbooks/deploy-ecr.yml` captures the currently running app image and tags it locally as `easydeploy:rollback` before attempting the new deployment. It obtains ECR credentials through the EC2 instance role, logs Docker into ECR, pulls the requested image, updates the application service, and checks `http://127.0.0.1/health`.
+
+If a task in the deployment block fails, the rescue path logs out of ECR, restarts the app using `easydeploy:rollback`, and checks the previous version's health. The playbook then reports the failed deployment. A failed Ansible result can therefore be expected when a deliberate failure test successfully exercises rollback; the recovery must be verified separately by checking the running image and health endpoint.
+
+A rollback test was performed using a deliberately nonexistent ECR tag. The image pull failed, the rescue block restored the prior image, and the rollback health check passed. After any such test, independently verify:
+
+```bash
+# On the Ansible controller (WSL), inspect the app image on EC2
+ansible easydeploy -i ansible/inventory/hosts.ini -b -m shell \
+  -a 'docker inspect easydeploy-app-1 | python3 -c '\''import json,sys; d=json.load(sys.stdin)[0]; print(d["Config"]["Image"], d["State"]["Status"])'\'''
+
+ansible easydeploy -i ansible/inventory/hosts.ini -b -m shell \
+  -a 'curl -fsS http://127.0.0.1/health'
+```
+
+## Troubleshooting
+
+| Symptom | Likely cause | Check / response |
+|---|---|---|
+| Ansible SSH times out | Current public IP is not allowed by the EC2 security group, or the instance/network is unavailable | Compare your current public IPv4 with `ssh_allowed_cidr`; update it through Terraform after reviewing a plan |
+| AWS CLI says session expired | The configured AWS login session has expired | Reauthenticate with the configured AWS login profile and verify `aws sts get-caller-identity` before Terraform operations |
+| Terraform wants to replace EC2 because the AMI changed | The latest-AMI data source found a newer image | Review the `ignore_changes = [ami]` lifecycle setting and inspect the plan; do not apply an unexpected replacement |
+| Ansible cannot find `compose.yaml` | The command ran from the wrong remote directory | Run Compose commands with `chdir: /opt/easydeploy` or `cd /opt/easydeploy` |
+| Ansible template error around `{{.Config.Image}}` | Docker's Go template syntax was parsed by Jinja | Use `docker inspect` JSON piped to Python to print image/status fields |
+| Grafana panels show no data | Dashboard time range may be fixed to old dates, or datasource/Prometheus query may be wrong | Select a rolling range (for example Last 6 hours); check Prometheus `/api/v1/targets` and query `up` |
+| Local Grafana port 3000 is already in use | Another local service occupies port 3000 | Use an unused local tunnel port, e.g. `-L 3001:127.0.0.1:3000` |
+| Jenkins linter returns Authentication required | The Pipeline Linter endpoint requires an authenticated Jenkins user | Use a Jenkins API token; do not disable Jenkins authentication |
+
+## Known limitations
+
+- **No GitHub webhook:** Jenkins is triggered manually from the local Jenkins UI. Pushes to GitHub do not automatically start a build.
+- **Local Jenkins controller:** Jenkins runs in WSL/Docker Desktop and is not a public, highly available controller.
+- **No HTTPS/TLS termination:** Nginx currently serves HTTP on port 80. Although the AWS security group includes an ingress rule for port 443, TLS certificates and HTTPS termination have not been configured. Do not describe the site as HTTPS-secured.
+- **No host-level exporter:** Node Exporter is not installed. The current dashboard monitors application metrics and target health; it does not provide validated EC2 CPU, memory, disk, or host-network metrics.
+- **No persistent deployment-history feature:** Jenkins build logs and image tags provide release traceability, but a separate deployment-history database/service has not been implemented.
+- **Rollback scope:** The playbook's rollback uses the previous image retained locally on the EC2 host. It is not a blue-green deployment and does not replace database/schema rollback or backup/recovery procedures.
+- **Manual public IP parameter:** The Jenkins `DEPLOY_HOST` parameter must be set to the current EC2 public IP when it changes.
+
+## Future improvements
+
+- Configure a secure GitHub webhook or another controlled event trigger for Jenkins.
+- Configure HTTPS with managed certificates and redirect HTTP to HTTPS.
+- Add Node Exporter or CloudWatch Agent for EC2 host-level telemetry.
+- Add centralized logs, alerts, retention policies, and dashboards for operational incidents.
+- Add an explicit deployment record/audit trail beyond Jenkins console logs and image tags.
+- Improve deployment availability with blue-green or canary releases.
+- Add automated backup and recovery exercises, including data persistence checks.
+- Consider AWS Systems Manager Session Manager as an alternative to inbound SSH.
+- Add policy-as-code and dependency/secret scanning to the CI pipeline.
+
+## References
+
+- [Terraform documentation](https://developer.hashicorp.com/terraform/docs)
+- [Ansible documentation](https://docs.ansible.com/)
+- [Jenkins documentation](https://www.jenkins.io/doc/)
+- [Docker documentation](https://docs.docker.com/)
+- [Amazon EC2 documentation](https://docs.aws.amazon.com/ec2/)
+- [Amazon ECR documentation](https://docs.aws.amazon.com/ecr/)
+- [Trivy documentation](https://trivy.dev/latest/docs/)
+- [Prometheus documentation](https://prometheus.io/docs/)
+- [Grafana documentation](https://grafana.com/docs/)
+- [Flask documentation](https://flask.palletsprojects.com/)
+- [Nginx documentation](https://nginx.org/en/docs/)
